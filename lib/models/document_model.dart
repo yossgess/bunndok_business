@@ -199,6 +199,7 @@ class OcrMetadata {
 enum OcrEngine {
   googleMLKit,
   tesseract,
+  remoteWorker,
 }
 
 /// Status of the scanning process

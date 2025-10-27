@@ -3,9 +3,12 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import '../models/document_model.dart';
+import '../models/ocr_job_model.dart';
 import '../modules/scanning/document_scanner.dart';
 import '../services/ocr_service.dart';
+import '../services/remote_ocr_service.dart';
 import '../services/storage_service.dart';
+import '../services/supabase_service.dart';
 import '../utils/logger.dart';
 import '../widgets/document_preview.dart';
 import '../widgets/parsed_data_card.dart';
@@ -22,12 +25,15 @@ class ScanScreen extends StatefulWidget {
 class _ScanScreenState extends State<ScanScreen> {
   final DocumentScanner _scanner = DocumentScanner();
   final OcrService _ocrService = OcrService();
+  final RemoteOcrService _remoteOcrService = RemoteOcrService();
   final StorageService _storageService = StorageService();
 
   ScanStatus _status = ScanStatus.idle;
   ScannedDocument? _currentDocument;
   String? _errorMessage;
   double _progress = 0;
+  bool _useRemoteOcr = true; // Toggle between local and remote OCR
+  String _statusMessage = '';
 
   @override
   void dispose() {
@@ -42,10 +48,11 @@ class _ScanScreenState extends State<ScanScreen> {
       _errorMessage = null;
       _currentDocument = null;
       _progress = 0;
+      _statusMessage = 'Scanning document...';
     });
 
     try {
-      // Step 1: Scan document (30% progress)
+      // Step 1: Scan document (20% progress)
       AppLogger.info('Starting document scan...');
       final String? imagePath = await _scanner.scanDocument();
 
@@ -53,18 +60,26 @@ class _ScanScreenState extends State<ScanScreen> {
         // User cancelled
         setState(() {
           _status = ScanStatus.idle;
+          _statusMessage = '';
         });
         return;
       }
 
       setState(() {
-        _progress = 0.3;
+        _progress = 0.2;
         _status = ScanStatus.processing;
       });
 
-      // Step 2: Process with OCR (70% progress)
-      AppLogger.info('Processing with OCR...');
-      final ScannedDocument document = await _ocrService.processDocument(imagePath);
+      // Step 2: Process with OCR
+      final ScannedDocument document;
+      
+      if (_useRemoteOcr && SupabaseService.isInitialized) {
+        // Use remote OCR with desktop worker
+        document = await _processWithRemoteOcr(imagePath);
+      } else {
+        // Use local OCR
+        document = await _processWithLocalOcr(imagePath);
+      }
 
       setState(() {
         _progress = 1.0;
@@ -77,6 +92,7 @@ class _ScanScreenState extends State<ScanScreen> {
       setState(() {
         _currentDocument = document;
         _status = ScanStatus.completed;
+        _statusMessage = '';
       });
 
       _showSuccessSnackBar();
@@ -85,6 +101,7 @@ class _ScanScreenState extends State<ScanScreen> {
       setState(() {
         _status = ScanStatus.error;
         _errorMessage = e.toString();
+        _statusMessage = '';
       });
       _showErrorDialog('Permission Required', e.toString());
     } catch (e, stackTrace) {
@@ -92,9 +109,110 @@ class _ScanScreenState extends State<ScanScreen> {
       setState(() {
         _status = ScanStatus.error;
         _errorMessage = e.toString();
+        _statusMessage = '';
       });
       _showErrorDialog('Scan Failed', 'An error occurred while scanning the document. Please try again.');
     }
+  }
+
+  /// Process with local OCR (Google ML Kit)
+  Future<ScannedDocument> _processWithLocalOcr(String imagePath) async {
+    setState(() {
+      _statusMessage = 'Processing with local OCR...';
+      _progress = 0.4;
+    });
+
+    AppLogger.info('Processing with local OCR...');
+    final ScannedDocument document = await _ocrService.processDocument(imagePath);
+
+    setState(() {
+      _progress = 0.9;
+    });
+
+    return document;
+  }
+
+  /// Process with remote OCR (Desktop worker)
+  Future<ScannedDocument> _processWithRemoteOcr(String imagePath) async {
+    setState(() {
+      _statusMessage = 'Uploading image to cloud...';
+      _progress = 0.3;
+    });
+
+    AppLogger.info('Processing with remote OCR (desktop worker)...');
+    
+    // Submit job and wait for completion
+    final String ocrText = await _remoteOcrService.processImage(
+      imagePath,
+      onStatusUpdate: (OcrJob job) {
+        setState(() {
+          if (job.isPending) {
+            _statusMessage = 'Waiting for desktop worker...';
+            _progress = 0.4;
+          } else if (job.isProcessing) {
+            _statusMessage = 'Desktop worker processing...';
+            _progress = 0.7;
+          }
+        });
+      },
+    );
+
+    setState(() {
+      _statusMessage = 'Parsing results...';
+      _progress = 0.9;
+    });
+
+    // Parse the OCR text
+    final parsedData = _parseOcrText(ocrText);
+
+    // Build document
+    final document = ScannedDocument(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      imagePath: imagePath,
+      scanDate: DateTime.now(),
+      rawText: ocrText,
+      parsedData: parsedData,
+      metadata: OcrMetadata(
+        primaryEngine: OcrEngine.remoteWorker, // Desktop worker with RTX 5090
+        confidence: 0.95, // Remote OCR typically has high confidence
+        processingTime: const Duration(seconds: 0),
+        usedFallback: false,
+      ),
+    );
+
+    return document;
+  }
+
+  /// Parse OCR text into structured data
+  ParsedDocumentData _parseOcrText(String text) {
+    // Basic parsing - you can enhance this
+    final lines = text.split('\n');
+    
+    String? merchantName;
+    double? totalAmount;
+    String? currency;
+    
+    // Try to find merchant name (usually first few lines)
+    if (lines.isNotEmpty) {
+      merchantName = lines.first.trim();
+    }
+    
+    // Try to find total amount
+    final amountRegex = RegExp(r'(\$|€|£|USD|EUR|GBP)?\s*(\d+[.,]\d{2})');
+    for (final line in lines) {
+      final match = amountRegex.firstMatch(line);
+      if (match != null) {
+        currency = match.group(1) ?? '\$';
+        totalAmount = double.tryParse(match.group(2)?.replaceAll(',', '.') ?? '');
+        if (totalAmount != null) break;
+      }
+    }
+    
+    return ParsedDocumentData(
+      merchantName: merchantName,
+      totalAmount: totalAmount,
+      currency: currency,
+    );
   }
 
   /// Show success snackbar
@@ -148,6 +266,68 @@ class _ScanScreenState extends State<ScanScreen> {
       appBar: AppBar(
         title: const Text('Scan Receipt'),
         actions: <Widget>[
+          // OCR Mode Toggle
+          PopupMenuButton<bool>(
+            icon: Icon(_useRemoteOcr ? Icons.cloud : Icons.phone_android),
+            tooltip: 'OCR Mode',
+            onSelected: (bool value) {
+              setState(() {
+                _useRemoteOcr = value;
+              });
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    value 
+                      ? '🖥️ Using Desktop Worker (RTX 5090)' 
+                      : '📱 Using Local OCR (Google ML Kit)',
+                  ),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            },
+            itemBuilder: (BuildContext context) => <PopupMenuEntry<bool>>[
+              PopupMenuItem<bool>(
+                value: true,
+                child: Row(
+                  children: <Widget>[
+                    const Icon(Icons.cloud),
+                    const SizedBox(width: 8),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        const Text('Remote OCR'),
+                        Text(
+                          'Desktop Worker (RTX 5090)',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              PopupMenuItem<bool>(
+                value: false,
+                child: Row(
+                  children: <Widget>[
+                    const Icon(Icons.phone_android),
+                    const SizedBox(width: 8),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        const Text('Local OCR'),
+                        Text(
+                          'Google ML Kit',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
           if (_currentDocument != null)
             IconButton(
               icon: const Icon(Icons.refresh),
@@ -213,9 +393,11 @@ class _ScanScreenState extends State<ScanScreen> {
 
   /// Processing state - scanning or running OCR
   Widget _buildProcessingState() {
-    final String statusText = _status == ScanStatus.scanning
-        ? 'Scanning document...'
-        : 'Processing with OCR...';
+    final String statusText = _statusMessage.isNotEmpty 
+        ? _statusMessage 
+        : (_status == ScanStatus.scanning
+            ? 'Scanning document...'
+            : 'Processing with OCR...');
 
     return Center(
       child: Padding(
@@ -227,8 +409,19 @@ class _ScanScreenState extends State<ScanScreen> {
             const SizedBox(height: 32),
             Text(
               statusText,
+              textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.titleLarge,
             ),
+            if (_useRemoteOcr && _status == ScanStatus.processing)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  '🖥️ Desktop Worker (RTX 5090)',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                ),
+              ),
             const SizedBox(height: 16),
             LinearProgressIndicator(
               value: _progress,
@@ -260,6 +453,12 @@ class _ScanScreenState extends State<ScanScreen> {
           _buildMetadataCard(),
           const SizedBox(height: 16),
 
+          // Raw OCR Text (especially important for remote worker)
+          if (_currentDocument!.rawText.isNotEmpty)
+            _buildRawTextCard(),
+          if (_currentDocument!.rawText.isNotEmpty)
+            const SizedBox(height: 16),
+
           // Parsed data
           ParsedDataCard(parsedData: _currentDocument!.parsedData),
           const SizedBox(height: 16),
@@ -277,6 +476,86 @@ class _ScanScreenState extends State<ScanScreen> {
             ],
           ),
         ],
+      ),
+    );
+  }
+
+  /// Build raw OCR text card
+  Widget _buildRawTextCard() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Icon(Icons.text_fields, color: Theme.of(context).colorScheme.primary),
+                const SizedBox(width: 8),
+                Text(
+                  'Raw OCR Text',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const Spacer(),
+                if (_currentDocument!.metadata.primaryEngine == OcrEngine.remoteWorker)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          Icons.computer,
+                          size: 14,
+                          color: Theme.of(context).colorScheme.primary,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          'RTX 5090',
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(context).colorScheme.primary,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+            const Divider(height: 24),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.grey[100],
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.grey[300]!),
+              ),
+              child: SelectableText(
+                _currentDocument!.rawText,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  fontFamily: 'monospace',
+                  height: 1.5,
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: <Widget>[
+                Icon(Icons.info_outline, size: 14, color: Colors.grey[600]),
+                const SizedBox(width: 4),
+                Text(
+                  '${_currentDocument!.rawText.split('\n').length} lines, ${_currentDocument!.rawText.length} characters',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Colors.grey[600],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

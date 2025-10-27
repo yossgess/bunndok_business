@@ -3,13 +3,41 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/document_model.dart';
 import '../utils/logger.dart';
 
-/// Service for Supabase cloud integration (placeholder for future implementation)
+/// Service for Supabase cloud integration
 class SupabaseService {
   static SupabaseClient? _client;
   static bool _initialized = false;
 
-  /// Initialize Supabase
-  static Future<void> initialize({
+  // Supabase configuration
+  static const String _supabaseUrl = 'https://ngrmtwhlzehyjqcdspqh.supabase.co';
+  static const String _supabaseAnonKey = 
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5ncm10d2hsemVoeWpxY2RzcHFoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjE1ODUzNTgsImV4cCI6MjA3NzE2MTM1OH0.sHvp7MmSZtsFa1FzAu_0nZLvzB1zWsVRDbSZevUQ_Yk';
+
+  /// Initialize Supabase with default configuration
+  static Future<void> initialize() async {
+    if (_initialized) {
+      AppLogger.warning('Supabase already initialized');
+      return;
+    }
+
+    try {
+      await Supabase.initialize(
+        url: _supabaseUrl,
+        anonKey: _supabaseAnonKey,
+      );
+
+      _client = Supabase.instance.client;
+      _initialized = true;
+
+      AppLogger.info('Supabase initialized successfully');
+    } catch (e, stackTrace) {
+      AppLogger.error('Failed to initialize Supabase', e, stackTrace);
+      rethrow;
+    }
+  }
+
+  /// Initialize Supabase with custom credentials
+  static Future<void> initializeWithCredentials({
     required String url,
     required String anonKey,
   }) async {
